@@ -1,0 +1,10 @@
+# Core — always required (Python 3.10+ recommended).
+# The offline test (tests/test_offline.py) needs only these.
+opencv-python-headless>=4.5
+pillow>=9.0
+numpy>=1.21
+scipy>=1.7
+pytesseract>=0.3.10        # also needs the tesseract-ocr binary on PATH
+
+# Optional — better scan-like degradation.
+augraphy

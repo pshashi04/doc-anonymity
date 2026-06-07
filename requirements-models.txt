@@ -1,0 +1,17 @@
+# Model-first stack (GPU recommended, Python 3.10+).
+# Tables = Microsoft Table Transformer; figures/logos detect = DocLayout-YOLO;
+# figure replacement = Stable Diffusion 2 inpainting. Weights auto-download on
+# first run into the HuggingFace cache (~6 GB total).
+#
+# Install torch matching your CUDA first, e.g. (CUDA 12.1):
+#   pip install torch --index-url https://download.pytorch.org/whl/cu121
+# then:
+#   pip install -r requirements-models.txt
+
+torch>=2.1
+transformers>=4.40
+timm>=0.9            # backbone for Table Transformer / DETR
+huggingface_hub>=0.23
+diffusers>=0.27
+accelerate>=0.30
+doclayout-yolo>=0.0.3
