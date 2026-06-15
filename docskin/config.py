@@ -14,6 +14,13 @@ class Config:
     ocr_min_conf: float = 30.0
     max_attempts: int = 5            # reseed + retry synthesis if a gate fails
 
+    # --- document detection / segmentation / dewarp (see dewarp.py) ---
+    segment_document: bool = True    # segment the page off its background (scenes)
+    dewarp_warped: bool = True       # rectify curled/folded pages with a grid remap
+    dewarp_curvature_thresh: float = 0.012  # boundary curl (frac. of page diagonal)
+                                           # above which the grid dewarp kicks in
+    composite_feather_px: int = 3    # edge feather when pasting the page back
+
     # --- structure recognition (model-first; see adapters/*) ---
     tables: bool = True              # detect + re-render table cells (Table Transformer)
     figures: bool = True             # replace figures (DocLayout-YOLO + figure synth)

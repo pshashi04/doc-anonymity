@@ -7,7 +7,17 @@ at all), so all execution happens here.
 
 ---
 
-## 0. What changed (verify these two features)
+## 0. What changed (verify these features)
+- **Document-on-background segmentation + warped-page dewarp** *(new)* — the
+  detect stage now **segments** the page off its background (bright-page prior +
+  GrabCut) and rectifies it with the right tool: a **4-point homography** for a
+  planar page, or a **Coons-patch grid dewarp** (`cv2.remap`) for a *warped*
+  (curled/folded) page. The document **mask + `PageTransform`** are carried to
+  compositing so the re-skinned page is pasted back into the **exact** region it
+  occupied (inverse homography or inverse grid remap, feather-blended inside the
+  mask). Tight crops still pass through as identity. All classical (opencv +
+  numpy + scipy); a learned model (DocTr++/GeoTr/DewarpNet) plugs in behind
+  `adapters/dewarp_base.DewarpAdapter`. See §3a and §6f.
 - **Tables** — `microsoft/table-transformer-detection` + `-structure-recognition`
   find tables and their row/column/header/spanning-cell structure. The page OCR
   words are assigned into cells, so each **cell** is re-rendered individually with
@@ -90,6 +100,22 @@ PASS tests/test_offline.py
 Any `AssertionError` here is a logic regression — stop and report it before running
 the model path.
 
+### 3a. Geometry smoke test (segmentation + dewarp, no models, ~2 seconds)
+Confirms the new detect/segment/dewarp/composite path. Needs only the core libs.
+```bash
+python tests/test_dewarp.py
+```
+**Expected:** three `OK` lines then `PASS`, e.g.
+```
+OK  planar      kind=perspective warped=False seg_iou=0.98 rt_iou=0.98 precision=1.00 page=572x724
+OK  warped      kind=grid        warped=True  seg_iou=1.00 rt_iou=0.99 precision=1.00 page=625x780
+OK  tight-crop  kind=identity   (no spurious scene/dewarp)
+PASS tests/test_dewarp.py
+```
+`seg_iou` = segmentation vs ground-truth page; `rt_iou`/`precision` = a re-skinned
+page composited back lands in the **exact** original region (precision ≈ 1.0 means
+no bleed onto the background). A warped page must select `kind=grid`.
+
 ---
 
 ## 4. Run the full pipeline on a real document
@@ -117,6 +143,8 @@ Subsequent runs are fast.
 | `--no-degrade` | skip scan-like degradation |
 | `--no-verify` | skip the privacy/trademark gate (not recommended) |
 | `--no-scene` | don't re-composite into the original scene |
+| `--no-segment` | skip page segmentation; use the legacy contour-quad detection only |
+| `--no-dewarp` | skip the warped-page grid dewarp (perspective rectify only) |
 
 Recommended **first real run** (fast, no 5 GB download), to validate structure
 before pulling diffusion weights:
@@ -189,6 +217,26 @@ r = Pipeline(config=Config(trademark_phash_min_hamming=64)).run("doc.jpg", "out_
 print(r.verify_report.summary(), "dropped:", r.dropped)   # expect FAIL + dropped True
 ```
 
+### 6f. Document-on-background + warped pages
+Run on a **photo of a document on a desk/table** (not a tight scan):
+```bash
+python run_demo.py /path/to/photo_of_document.jpg --figure-backend procedural
+```
+- `<id>_synthetic.png` is a **flat, upright** page — the background is gone and any
+  curl is straightened (text rows run horizontally).
+- `<id>_synthetic_scene.png` shows the re-skinned page pasted back into the photo,
+  filling the **exact** region the original document occupied (curved edges and
+  all), with the surrounding background untouched.
+- Inspect the chosen geometry from the scrubbed IDR:
+```python
+import json
+d = json.load(open("demo_out/<id>_idr.json"))
+print(d["is_scene"], d["meta"]["dewarp"])   # e.g. True {'method': 'grid', 'is_warped': True, ...}
+```
+  `method` is `perspective` for a planar page, `grid` for a warped one, `identity`
+  for a tight crop. Force perspective-only with `--no-dewarp`, or the legacy
+  contour-quad detector with `--no-segment`.
+
 ### 6e. No real content leaks to disk
 ```bash
 # the scrubbed IDR must not contain any recognizable original string
@@ -201,6 +249,10 @@ grep -i "<a real name/number you can see on the input>" demo_out/demo_idr.json |
 | Field | Default | Use |
 |---|---|---|
 | `tables` / `figures` / `logos` | `True` | feature toggles |
+| `segment_document` | `True` | segment the page off its background (scenes); `False` = legacy contour quad |
+| `dewarp_warped` | `True` | rectify curled/folded pages with the Coons grid remap |
+| `dewarp_curvature_thresh` | `0.012` | boundary curl (fraction of page diagonal) above which the grid dewarp engages; lower = more eager to dewarp |
+| `composite_feather_px` | `3` | edge feather (px) when pasting the page back into the scene |
 | `figure_backend` | `"diffusion"` | `"procedural"` to skip SD entirely; `"folder"` to pick from your own images |
 | `figure_folder` | `""` | path to a folder of jpg/png images — used when `figure_backend="folder"` |
 | `device` | `"auto"` | force `"cpu"` / `"cuda"` |
@@ -229,6 +281,10 @@ print(res.verify_report.summary(), "dropped:", res.dropped)
 | `pytesseract ... tesseract is not installed` | install Tesseract (2a) and ensure it’s on PATH |
 | CUDA out of memory (diffusion) | `--figure-backend procedural`, or `--device cpu`, or free VRAM |
 | Tables not detected | lower `table_detect_conf`; ensure the page is reasonably high-res/rectified |
+| Page on a background not segmented (treated as a crop) | the page must be the lighter region vs the background; for same-colour surfaces use `--no-segment` (legacy quad) or pre-crop |
+| Warped page not dewarped (rectified flat-but-skewed) | lower `dewarp_curvature_thresh` (e.g. `0.008`); ensure the whole page outline is visible so its boundary curves can be traced |
+| Re-composited page bleeds past the document edge | raise `composite_feather_px` slightly, or check the segmentation mask in the IDR `meta` |
+| `ModuleNotFoundError: scipy` | `pip install -r requirements.txt` (scipy backs the grid-dewarp inverse map) |
 | Logos misclassified as figures (or vice-versa) | tune the heuristic in `stages/structure.py::classify_region` |
 | Slow first run | one-time weight download; cached afterwards |
 | Want fully offline | pre-download weights, set `HF_HUB_OFFLINE=1` |
@@ -236,6 +292,12 @@ print(res.verify_report.summary(), "dropped:", res.dropped)
 ---
 
 ## 9. Architecture pointers (for swaps/extension)
+- Detection / segmentation / dewarp: `dewarp.py` (classical engine: `segment_document`,
+  `mask_to_corners`, `boundary_curves`, `rectify_perspective`, `rectify_grid`,
+  `PageTransform`) ← `stages/detect_doc.py` (orchestration) and `stages/composite.py`
+  (reinsertion). Learned swap behind `adapters/dewarp_base.DewarpAdapter`
+  (DocTr++/GeoTr backward-map, DewarpNet, U-Net page seg) — pass it as
+  `Pipeline(dewarp_adapter=...)`.
 - Tables: `adapters/table_base.py` (interface) ← `adapters/table_tatr.py` (TATR).
 - Layout: `adapters/layout_base.py` ← `adapters/layout_doclayout.py`.
 - Figure synth: `generators/figure_gen.py` (`FigureSynth`, diffusion + procedural).

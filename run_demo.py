@@ -30,6 +30,10 @@ def main():
     ap.add_argument("--no-degrade", action="store_true")
     ap.add_argument("--no-verify", action="store_true")
     ap.add_argument("--no-scene", action="store_true", help="skip scene re-composite")
+    ap.add_argument("--no-segment", action="store_true",
+                    help="skip document segmentation (legacy contour-quad detection)")
+    ap.add_argument("--no-dewarp", action="store_true",
+                    help="skip warped-page grid dewarp (perspective rectify only)")
     ap.add_argument("--figure-backend", choices=["diffusion", "procedural", "folder"],
                     default="diffusion", help="figure replacement engine")
     ap.add_argument("--figure-folder", default="",
@@ -50,6 +54,8 @@ def main():
         degrade=not args.no_degrade,
         verify=not args.no_verify,
         write_scene_output=not args.no_scene,
+        segment_document=not args.no_segment,
+        dewarp_warped=not args.no_dewarp,
         figure_backend=args.figure_backend,
         figure_folder=args.figure_folder,
         device=args.device,

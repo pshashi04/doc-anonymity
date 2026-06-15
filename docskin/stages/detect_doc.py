@@ -1,51 +1,104 @@
-"""Stage 2 — Document detection & dewarp.
+"""Stage 2 — Document detection, segmentation & dewarp.
 
-Finds the document quadrilateral in a scene and perspective-rectifies it to a
-flat page. For a tight crop (no clear quad / quad ~ full frame) it degrades
-gracefully to the identity (whole image is the page).
+Finds the document in a scene and rectifies it to a flat page, choosing the
+right tool for the page's geometry:
 
-Classical CV only — a learned document-segmentation model is a Phase 2 swap.
+  * **tight crop** (page already fills the frame) -> identity, whole image is
+    the page;
+  * **planar page in a scene** -> segment it from the background and rectify
+    with a 4-point homography;
+  * **warped page** (curl / fold) -> segment it, fit the four boundary curves
+    and rectify with a Coons-patch grid remap.
+
+In every scene case we keep the document **mask** so the re-skinned page is
+pasted back into the *exact* region it occupied (see ``stages/composite.py``).
+
+Classical CV only by default; a learned page-segmentation / dewarp model plugs
+in behind ``adapters/dewarp_base.DewarpAdapter``.
 """
 from __future__ import annotations
 
-from typing import Optional, Tuple
+from dataclasses import dataclass
+from typing import Optional
 import numpy as np
 import cv2
 
-from ..utils.geometry import order_quad, warp_to_page
+from .. import dewarp as dw
 
 
-def _largest_quad(image: np.ndarray) -> Optional[np.ndarray]:
+@dataclass
+class DetectionResult:
+    page_bgr: np.ndarray
+    transform: dw.PageTransform
+    is_scene: bool
+    is_warped: bool = False
+    quad: Optional[np.ndarray] = None
+    mask: Optional[np.ndarray] = None
+
+
+def detect_and_rectify(image: np.ndarray, *, segment: bool = True,
+                       allow_warp: bool = True, curvature_thresh: float = 0.012,
+                       dewarp_adapter=None) -> DetectionResult:
+    """Segment + rectify a document image.
+
+    Args:
+        segment: run document segmentation (set False to force the legacy
+            contour-quad behaviour / pure tight-crop handling).
+        allow_warp: allow the Coons grid dewarp for warped pages.
+        curvature_thresh: boundary-curve deviation (fraction of the page
+            diagonal) above which the page is treated as warped.
+        dewarp_adapter: optional learned ``DewarpAdapter``; overrides the
+            classical path entirely.
+    """
     h, w = image.shape[:2]
-    area_img = h * w
-    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
-    gray = cv2.GaussianBlur(gray, (5, 5), 0)
-    edges = cv2.Canny(gray, 50, 150)
-    edges = cv2.dilate(edges, np.ones((5, 5), np.uint8), iterations=2)
-    cnts, _ = cv2.findContours(edges, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    best = None
-    best_area = 0.0
-    for c in cnts:
-        area = cv2.contourArea(c)
-        if area < 0.15 * area_img:
-            continue
-        peri = cv2.arcLength(c, True)
-        approx = cv2.approxPolyDP(c, 0.02 * peri, True)
-        if len(approx) == 4 and area > best_area:
-            best, best_area = approx, area
-    # Reject if the detected quad is essentially the whole frame -> treat as crop.
-    if best is not None and best_area < 0.985 * area_img:
-        return best.reshape(4, 2).astype("float32")
-    return None
 
+    if dewarp_adapter is not None:
+        res = dewarp_adapter.segment_and_rectify(image)
+        return DetectionResult(page_bgr=res.page_bgr, transform=res.transform,
+                               is_scene=res.is_scene, is_warped=res.is_warped,
+                               quad=res.transform.quad, mask=res.mask)
 
-def detect_and_rectify(image: np.ndarray
-                       ) -> Tuple[np.ndarray, Optional[np.ndarray], Optional[np.ndarray], bool]:
-    """Returns (page_bgr, H_scene_to_page, scene_quad, is_scene)."""
-    quad = _largest_quad(image)
-    if quad is None:
-        # Tight crop: identity mapping, whole image is the page.
-        return image.copy(), None, None, False
-    quad = order_quad(quad)
-    page, H = warp_to_page(image, quad)
-    return page, H, quad, True
+    identity = DetectionResult(
+        page_bgr=image.copy(),
+        transform=dw.PageTransform(kind="identity", scene_size=(h, w),
+                                   page_size=(h, w)),
+        is_scene=False)
+
+    if not segment:
+        # Legacy behaviour: only rectify when a clean sub-frame quad is found.
+        quad_hint = dw._edge_quad(image)
+        if quad_hint is None:
+            return identity
+        page, transform = dw.rectify_perspective(image, quad_hint)
+        return DetectionResult(page_bgr=page, transform=transform, is_scene=True,
+                               quad=transform.quad, mask=transform.mask)
+
+    # Segment the page from its background (bright-page prior + GrabCut). We do
+    # NOT seed with the edge quad: in a tight crop that contour latches onto ink.
+    mask = dw.segment_document(image)
+
+    # No real background around the page (it fills the frame) -> tight crop.
+    if not dw.looks_like_scene(image, mask):
+        return identity
+
+    corners = dw.mask_to_corners(mask)
+    if corners is None:
+        quad_hint = dw._edge_quad(image)
+        if quad_hint is None:
+            return identity
+        page, transform = dw.rectify_perspective(image, quad_hint, mask=mask)
+        return DetectionResult(page_bgr=page, transform=transform, is_scene=True,
+                               quad=transform.quad, mask=mask)
+
+    curves = dw.boundary_curves(mask, corners) if allow_warp else None
+    diag = float(np.hypot(w, h))
+    curl = dw.warpedness(curves, diag) if curves else 0.0
+
+    if curves is not None and curl > curvature_thresh:
+        page, transform = dw.rectify_grid(image, mask, curves, corners)
+        return DetectionResult(page_bgr=page, transform=transform, is_scene=True,
+                               is_warped=True, quad=corners, mask=mask)
+
+    page, transform = dw.rectify_perspective(image, corners, mask=mask)
+    return DetectionResult(page_bgr=page, transform=transform, is_scene=True,
+                           quad=corners, mask=mask)

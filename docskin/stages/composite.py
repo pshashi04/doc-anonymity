@@ -1,19 +1,22 @@
 """Stage 6 — Composite. Place the re-skinned page back into the scene.
 
-If the input was a scene crop, warp the rectified+re-skinned page back into the
-original photo via the inverse homography. Otherwise the rectified page IS the
-output.
+If the input was a scene (planar or warped), warp the rectified + re-skinned
+page back into the original photo using the `PageTransform` produced at
+detection — an inverse homography for a planar page, or the inverse grid remap
+for a warped one — and blend it inside the document mask so it fills the *exact*
+region the original document occupied. For a tight crop the rectified page IS
+the output.
 """
 from __future__ import annotations
 
 from typing import Optional
 import numpy as np
 
-from ..utils.geometry import warp_page_into_scene
+from ..dewarp import PageTransform
 
 
 def composite(reskinned_page: np.ndarray, scene: Optional[np.ndarray],
-              H_scene_to_page: Optional[np.ndarray]) -> np.ndarray:
-    if scene is None or H_scene_to_page is None:
+              transform: Optional[PageTransform], feather_px: int = 3) -> np.ndarray:
+    if scene is None or transform is None or transform.kind == "identity":
         return reskinned_page
-    return warp_page_into_scene(reskinned_page, scene, H_scene_to_page)
+    return transform.into_scene(reskinned_page, scene, feather_px=feather_px)

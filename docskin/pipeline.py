@@ -32,7 +32,8 @@ class Pipeline:
     def __init__(self, ocr: Optional[OCRAdapter] = None, config: Optional[Config] = None,
                  table_adapter: Optional[TableAdapter] = None,
                  layout_adapter: Optional[LayoutAdapter] = None,
-                 figure_synth: Optional[FigureSynth] = None):
+                 figure_synth: Optional[FigureSynth] = None,
+                 dewarp_adapter=None):
         self.config = config or Config()
         self.ocr = ocr or TesseractOCR(min_conf=self.config.ocr_min_conf)
         # Heavy model adapters are built lazily (only when enabled & needed), so a
@@ -40,6 +41,8 @@ class Pipeline:
         self._table_adapter = table_adapter
         self._layout_adapter = layout_adapter
         self._figure_synth = figure_synth
+        # Optional learned page-segmentation / dewarp model (default: classical).
+        self._dewarp_adapter = dewarp_adapter
 
     # --- lazy adapter builders ---------------------------------------------- #
     def _tables(self) -> Optional[TableAdapter]:
@@ -82,8 +85,15 @@ class Pipeline:
         # 1. ingest
         scene = ingest.load_image(image_path)
 
-        # 2. detect + rectify
-        page_bgr, H, quad, is_scene = detect_doc.detect_and_rectify(scene)
+        # 2. detect + segment + rectify (handles tight crops, planar scenes and
+        #    warped/curled pages; keeps the doc mask + transform for compositing)
+        det = detect_doc.detect_and_rectify(
+            scene, segment=cfg.segment_document, allow_warp=cfg.dewarp_warped,
+            curvature_thresh=cfg.dewarp_curvature_thresh,
+            dewarp_adapter=self._dewarp_adapter)
+        page_bgr = det.page_bgr
+        transform = det.transform
+        is_scene = det.is_scene
 
         # 3. analyze -> IDR (text lines + tables + figures/logos)
         doc = analyze.analyze(page_bgr, self.ocr, doc_id,
@@ -91,8 +101,15 @@ class Pipeline:
                               layout_adapter=self._layout(),
                               include_logos=cfg.logos, include_figures=cfg.figures)
         doc.is_scene = is_scene
-        doc.scene_quad = [tuple(p) for p in quad.tolist()] if quad is not None else None
-        doc.scene_to_page_homography = H.tolist() if H is not None else None
+        doc.scene_quad = ([tuple(p) for p in det.quad.tolist()]
+                          if det.quad is not None else None)
+        doc.scene_to_page_homography = (transform.H.tolist()
+                                        if transform.H is not None else None)
+        doc.meta["dewarp"] = {
+            "method": transform.kind,
+            "is_warped": det.is_warped,
+            "page_size": list(transform.page_size) if transform.page_size else None,
+        }
 
         figure_synth = self._figure()
 
@@ -124,8 +141,9 @@ class Pipeline:
 
         # 6. composite back into scene (optional)
         scene_out = None
-        if is_scene and cfg.write_scene_output and H is not None:
-            scene_out = composite.composite(reskinned, scene, H)
+        if is_scene and cfg.write_scene_output and transform.kind != "identity":
+            scene_out = composite.composite(reskinned, scene, transform,
+                                            feather_px=cfg.composite_feather_px)
 
         # 7. degrade (applied to whichever images we ship)
         rectified_final = degrade.degrade(reskinned, cfg.degrade, cfg.degrade_seed)
